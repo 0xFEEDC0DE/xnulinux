@@ -81,11 +81,20 @@ xnu_world_call:
 	W(x9)
 	mov	x19, #0
 	b	2f
-xnu_world_abort:			/* from the upcall: Linux keys and TPIDR are live */
+/*
+ * From the upcall: Linux keys, TPIDR and user half are live. The upcall's TO_LINUX_MM already switched, and Linux may
+ * have scheduled during the host call since, so the TTBR0 saved at the last TO_XNU_MM is stale: loading it again would
+ * leave this CPU on an mm Linux has moved off (the next task with the same mm faults on its user addresses for ever).
+ */
+xnu_world_abort:
+	W(x9)
+	mov	x19, #1
+	b	3f
+xnu_world_abort_mm:			/* from a fault in XNU: XNU's user half is live */
 	W(x9)
 	mov	x19, #1
 2:	TO_LINUX_MM
-	ldr	x18, [x9, #464]
+3:	ldr	x18, [x9, #464]
 	ldr	x10, [x9, #216]
 	msr	tpidr_el0, x10
 	ldr	x10, [x9, #224]
@@ -113,7 +122,7 @@ xnu_world_fault_abort:			/* exception return here: XNU keys live, XNU stack */
 	add	x0, x9, #240		/* load Linux keys */
 	add	x1, x9, #328		/* save XNU keys */
 	bl	fki_pac_swap
-	b	xnu_world_abort
+	b	xnu_world_abort_mm
 	.size	xnu_world_fault_abort, . - xnu_world_fault_abort
 
 	.globl	xnu_world_upcall
@@ -127,6 +136,11 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	stp	x25, x26, [x9, #160]
 	stp	x27, x28, [x9, #176]
 	stp	x29, x30, [x9, #192]
+	/* d8-d15 are callee-saved (AAPCS64); Linux reuses the FP/SIMD registers during the upcall */
+	stp	d8, d9, [sp, #-64]!
+	stp	d10, d11, [sp, #16]
+	stp	d12, d13, [sp, #32]
+	stp	d14, d15, [sp, #48]
 	mov	x10, sp
 	str	x10, [x9, #208]
 	mov	x19, x0
@@ -161,6 +175,10 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	W(x9)
 	ldr	x10, [x9, #208]
 	mov	sp, x10
+	ldp	d10, d11, [sp, #16]
+	ldp	d12, d13, [sp, #32]
+	ldp	d14, d15, [sp, #48]
+	ldp	d8, d9, [sp], #64
 	ldp	x19, x20, [x9, #112]
 	ldp	x21, x22, [x9, #128]
 	ldp	x23, x24, [x9, #144]
@@ -178,6 +196,34 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	.globl	xnu_fault_tramp
 	.type	xnu_fault_tramp, %function
 xnu_fault_tramp:
+	/*
+	 * The FP/SIMD registers too: vm_fault may make upcalls, and Linux reuses them there (fki_fpsimd_forget). The
+	 * faulting instruction is often the SIMD store itself (uuid_copy and memcpy store with q registers): retried with
+	 * a clobbered q0, it stored zeros, e.g. the first write to a page of skywalk flow advisories.
+	 */
+	sub	sp, sp, #528
+	stp	q0, q1, [sp, #0]
+	stp	q2, q3, [sp, #32]
+	stp	q4, q5, [sp, #64]
+	stp	q6, q7, [sp, #96]
+	stp	q8, q9, [sp, #128]
+	stp	q10, q11, [sp, #160]
+	stp	q12, q13, [sp, #192]
+	stp	q14, q15, [sp, #224]
+	stp	q16, q17, [sp, #256]
+	stp	q18, q19, [sp, #288]
+	stp	q20, q21, [sp, #320]
+	stp	q22, q23, [sp, #352]
+	stp	q24, q25, [sp, #384]
+	stp	q26, q27, [sp, #416]
+	stp	q28, q29, [sp, #448]
+	stp	q30, q31, [sp, #480]
+	str	x0, [sp, #-16]!		/* a scratch register for FPSR and FPCR */
+	mrs	x0, fpsr
+	str	x0, [sp, #16 + 512]
+	mrs	x0, fpcr
+	str	x0, [sp, #16 + 520]
+	ldr	x0, [sp], #16
 	sub	sp, sp, #256
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
@@ -205,6 +251,26 @@ xnu_fault_tramp:
 	msr	elr_el1, x0
 	ldr	x1, [sp, #248]
 	msr	spsr_el1, x1
+	ldr	x1, [sp, #256 + 512]
+	msr	fpsr, x1
+	ldr	x1, [sp, #256 + 520]
+	msr	fpcr, x1
+	ldp	q0, q1, [sp, #256 + 0]
+	ldp	q2, q3, [sp, #256 + 32]
+	ldp	q4, q5, [sp, #256 + 64]
+	ldp	q6, q7, [sp, #256 + 96]
+	ldp	q8, q9, [sp, #256 + 128]
+	ldp	q10, q11, [sp, #256 + 160]
+	ldp	q12, q13, [sp, #256 + 192]
+	ldp	q14, q15, [sp, #256 + 224]
+	ldp	q16, q17, [sp, #256 + 256]
+	ldp	q18, q19, [sp, #256 + 288]
+	ldp	q20, q21, [sp, #256 + 320]
+	ldp	q22, q23, [sp, #256 + 352]
+	ldp	q24, q25, [sp, #256 + 384]
+	ldp	q26, q27, [sp, #256 + 416]
+	ldp	q28, q29, [sp, #256 + 448]
+	ldp	q30, q31, [sp, #256 + 480]
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -221,7 +287,7 @@ xnu_fault_tramp:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #256
+	add	sp, sp, #256 + 528
 	eret
 	.size	xnu_fault_tramp, . - xnu_fault_tramp
 
@@ -297,6 +363,11 @@ xnu_world_upcall_el0:
 	stp	x25, x26, [x9, #160]
 	stp	x27, x28, [x9, #176]
 	stp	x29, x30, [x9, #192]
+	/* d8-d15 are callee-saved (AAPCS64); Linux reuses the FP/SIMD registers during the upcall */
+	stp	d8, d9, [sp, #-64]!
+	stp	d10, d11, [sp, #16]
+	stp	d12, d13, [sp, #32]
+	stp	d14, d15, [sp, #48]
 	mov	x10, sp
 	str	x10, [x9, #208]
 	mov	x19, x0
@@ -327,6 +398,10 @@ xnu_world_upcall_el0:
 	msr	tpidr_el0, x10		/* restore XNU TPIDR_EL0 */
 	ldr	x10, [x9, #208]
 	mov	sp, x10
+	ldp	d10, d11, [sp, #16]
+	ldp	d12, d13, [sp, #32]
+	ldp	d14, d15, [sp, #48]
+	ldp	d8, d9, [sp], #64
 	ldp	x19, x20, [x9, #112]
 	ldp	x21, x22, [x9, #128]
 	ldp	x23, x24, [x9, #144]
@@ -334,6 +409,12 @@ xnu_world_upcall_el0:
 	ldp	x27, x28, [x9, #176]
 	ldp	x29, x30, [x9, #192]
 	ret
+/*
+ * The host could not switch PAC keys. XNU is not returned to: the run ends as from a hook that says so. After the first
+ * swap XNU's keys are still loaded, and fki_leave loads Linux's once more (the host's own keys that cannot be put back
+ * are fki's to give up on); after the second, Linux's are. Linux's TPIDR_EL0 is live in both.
+ */
 .Lpac_fail_el0:
 	bl	xnu_world_pac_abort_el0
+	b	xnu_world_abort_el0
 	.size	xnu_world_upcall_el0, . - xnu_world_upcall_el0
